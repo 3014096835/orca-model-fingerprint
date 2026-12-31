@@ -1,0 +1,233 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "model-fingerprint",
+  "name": "模型指纹 · Model Fingerprint",
+  "version": "1.0.0",
+  "description": "在 Orca 中基于 Dubias (lmfpd) 与 ModelBank 交叉复核测量大语言模型数字行为指纹，提供底部状态栏判定灯、右侧指纹面板、多通道顺序独立抽检（Codex / Antigravity / HTTP API）、Dubias 参考库定期热更新与 CLI 测试对话自动清理。",
+  "license": "MIT",
+  "author": {
+    "name": "二十三画生",
+    "url": "https://github.com/3014096835"
+  },
+  "repository": "https://github.com/3014096835/orca-model-fingerprint",
+  "homepage": "https://github.com/3014096835/orca-model-fingerprint",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "fingerprint",
+        "title": "模型指纹",
+        "icon": "activity",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "openPanel",
+        "title": "模型指纹: 打开面板"
+      },
+      {
+        "id": "probeNow",
+        "title": "模型指纹: Dubias 顺序抽测 3 组"
+      },
+      {
+        "id": "probeModelBank",
+        "title": "模型指纹: ModelBank 双库抽测 3 组"
+      },
+      {
+        "id": "stopProbe",
+        "title": "模型指纹: 停止当前抽测"
+      },
+      {
+        "id": "updateBank",
+        "title": "模型指纹: 检查并更新 Dubias 参考库"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "lamp",
+        "text": "指纹 · 待测",
+        "icon": "activity",
+        "tooltip": "模型指纹监测：点击打开面板或查看抽检记录",
+        "command": "openPanel"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "backend",
+        "title": "抽检通道",
+        "description": "用于发起独立数字取样请求的后端。Codex CLI 支持高隔离度；Antigravity CLI 可测本机 agy 模型；HTTP API 可直测 OpenAI/Anthropic 兼容端点。",
+        "type": "string",
+        "default": "codex",
+        "enum": [
+          "codex",
+          "antigravity",
+          "api"
+        ],
+        "enumLabels": [
+          "Codex CLI（隔离抽检）",
+          "Antigravity CLI（agy -p）",
+          "HTTP API（直连端点）"
+        ]
+      },
+      {
+        "key": "targetModel",
+        "title": "目标模型 ID",
+        "description": "留空时尝试自动读取当前通道的默认模型（如 Codex config.toml）；填写具体模型 ID 时固定抽测该型号。",
+        "type": "string",
+        "default": "",
+        "placeholder": "如 gpt-6.3-astra / gemini-4-neon-medium"
+      },
+      {
+        "key": "effort",
+        "title": "抽检推理强度",
+        "description": "独立抽检请求使用的推理档位。当 Antigravity 模型名已自带档位后缀时，自动以模型自带档位为准，不重复传递 --effort。",
+        "type": "string",
+        "default": "medium",
+        "enum": [
+          "",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "enumLabels": [
+          "默认（不显式指定）",
+          "低 · Low",
+          "中 · Medium",
+          "高 · High",
+          "超高 · XHigh",
+          "极高 · Max",
+          "极致 · Ultra"
+        ]
+      },
+      {
+        "key": "apiBaseUrl",
+        "title": "HTTP API 基址",
+        "description": "仅在「HTTP API」通道生效，如 https://api.openai.com/v1 或兼容中转站地址。",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://api.example.com/v1"
+      },
+      {
+        "key": "apiKind",
+        "title": "HTTP API 协议",
+        "description": "仅在「HTTP API」通道生效。",
+        "type": "string",
+        "default": "responses",
+        "enum": [
+          "responses",
+          "chat_completions",
+          "messages"
+        ],
+        "enumLabels": [
+          "OpenAI Responses",
+          "OpenAI Chat Completions",
+          "Anthropic Messages"
+        ]
+      },
+      {
+        "key": "httpProxy",
+        "title": "抽检 HTTP 代理（可选）",
+        "description": "仅作用于抽检子进程、Dubias 参考库更新与 ModelBank 隔离浏览器，如 http://127.0.0.1:7897。留空则沿用系统/进程代理。",
+        "type": "string",
+        "default": "",
+        "placeholder": "http://127.0.0.1:7897"
+      },
+      {
+        "key": "dubiasUpdateIntervalHours",
+        "title": "Dubias 参考库定期检查周期",
+        "description": "按设定周期在后台比对上游参考库版本号，仅在有新模型发布时增量下载并热更新，无更新几乎零流量。",
+        "type": "integer",
+        "default": 24,
+        "enum": [
+          0,
+          24,
+          72,
+          168
+        ],
+        "enumLabels": [
+          "关闭定期更新",
+          "每 24 小时（推荐）",
+          "每 3 天",
+          "每 7 天"
+        ]
+      },
+      {
+        "key": "autoCleanCliHistory",
+        "title": "抽测后自动清理 CLI 对话记录",
+        "description": "Codex 启用 --ephemeral 不落盘会话；Antigravity 抽测后按本次生成的精确 conversation_id 自动删除测试对话，避免 CLI 留下大量测试记录。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoProbeOnFirstDaily",
+        "title": "每日首轮自动抽检",
+        "description": "当天首次检测到活跃 Agent 开始工作时自动触发 3 组 Dubias 抽检（消耗模型额度，默认关闭）。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoProbeOnNewSession",
+        "title": "新会话首轮自动抽检",
+        "description": "检测到新 Agent 会话启动时自动触发 3 组 Dubias 抽检（消耗模型额度，默认关闭）。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoProbeRandomPercent",
+        "title": "随机抽检概率 (%)",
+        "description": "每次 Agent 轮次完成时按此概率随机触发自动抽检（0 表示关闭，消耗模型额度）。",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "autoModelBankRecheck",
+        "title": "存疑/不一致时自动 ModelBank 复核",
+        "description": "Dubias 首测取得 3 组有效样本但判定为存疑或不一致时，自动用本机 Edge/Chrome 从 ModelBank 取 3 道原题交叉复核（默认关闭，会额外消耗 3 次请求）。",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

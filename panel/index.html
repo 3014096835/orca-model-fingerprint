@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>模型指纹 · Model Fingerprint</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.mjs"></script>
+</head>
+<body>
+  <header class="header">
+    <div class="header-title">
+      <span class="brand-icon" id="brand-lamp" data-lamp="idle" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/>
+          <path d="M14 13.12c0 2.38 0 6.38-1 8.88"/>
+          <path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/>
+          <path d="M2 12a10 10 0 0 1 18-6"/>
+          <path d="M2 16h.01"/>
+          <path d="M21.8 16c.2-2 .131-5.354 0-6"/>
+          <path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/>
+          <path d="M8.65 22c.21-.66.45-1.32.57-2"/>
+          <path d="M9 6.8a6 6 0 0 1 9 5.2v2"/>
+        </svg>
+      </span>
+      <div class="title-stack">
+        <h1>模型指纹</h1>
+        <span class="bank-badge" id="bank-badge" title="Dubias 本地参考库状态">参考库加载中…</span>
+      </div>
+    </div>
+    <div class="header-links">
+      <button type="button" class="pill-link" id="open-dubias" title="在默认浏览器打开 Dubias 官网">Dubias ↗</button>
+      <button type="button" class="pill-link" id="open-modelbank" title="在默认浏览器打开 ModelBank 手动检测页">ModelBank ↗</button>
+    </div>
+  </header>
+
+  <section class="hero-card" id="hero-card" data-lamp="idle">
+    <div class="hero-top">
+      <div class="lamp-wrap">
+        <span class="lamp-orb" id="hero-lamp" data-lamp="idle"></span>
+        <div class="hero-copy">
+          <div class="hero-verdict" id="hero-verdict">等待首次抽测</div>
+          <div class="hero-sub" id="hero-sub">点击下方顺序独立抽测 3 组，或粘贴数字本地离线计分</div>
+        </div>
+      </div>
+      <div class="hero-meta" id="hero-time">—</div>
+    </div>
+
+    <div class="hero-chips" id="hero-chips" hidden></div>
+
+    <div class="progress-grid" id="progress-grid" hidden>
+      <div class="slot-pill" data-slot="0">
+        <div class="slot-head"><span class="slot-index">1</span><span class="slot-name">独立对话 1</span></div>
+        <span class="slot-state">排队中</span>
+      </div>
+      <div class="slot-pill" data-slot="1">
+        <div class="slot-head"><span class="slot-index">2</span><span class="slot-name">独立对话 2</span></div>
+        <span class="slot-state">排队中</span>
+      </div>
+      <div class="slot-pill" data-slot="2">
+        <div class="slot-head"><span class="slot-index">3</span><span class="slot-name">独立对话 3</span></div>
+        <span class="slot-state">排队中</span>
+      </div>
+    </div>
+
+    <p class="banner-error" id="banner-error" hidden></p>
+  </section>
+
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab active" data-tab="probe" role="tab" aria-selected="true">指纹抽测</button>
+    <button type="button" class="tab" data-tab="history" role="tab" aria-selected="false">历史记录 <span id="history-count">0</span></button>
+    <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false">设置与环境</button>
+  </nav>
+
+  <!-- Tab 1: 指纹抽测 -->
+  <main class="tab-panel active" id="tab-probe">
+    <section class="card control-card">
+      <div class="form-row two-col">
+        <label class="field">
+          <span class="field-title">抽检通道</span>
+          <select id="probe-backend">
+            <option value="codex">Codex CLI（隔离）</option>
+            <option value="antigravity">Antigravity (agy)</option>
+            <option value="api">HTTP API（直连）</option>
+          </select>
+        </label>
+        <label class="field">
+          <div class="field-label-row">
+            <span class="field-title">推理档位</span>
+            <span class="field-hint" id="effort-hint"></span>
+          </div>
+          <select id="probe-effort">
+            <option value="low">低 · Low</option>
+            <option value="medium">中 · Medium</option>
+            <option value="high">高 · High</option>
+            <option value="xhigh">超高 · XHigh</option>
+            <option value="max">极高 · Max</option>
+            <option value="ultra">极致 · Ultra</option>
+            <option value="">默认</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <div class="field">
+          <div class="field-label-row">
+            <span class="field-title">目标模型</span>
+            <div class="card-actions">
+              <span class="field-hint" id="model-sync-hint">未同步</span>
+              <button type="button" class="sync-btn" id="btn-sync-models" title="立即刷新当前通道的模型列表">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+                  <path d="M3 3v5h5"/>
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+                  <path d="M16 16h5v5"/>
+                </svg>
+                <span>同步</span>
+              </button>
+            </div>
+          </div>
+          <select id="probe-model-select"></select>
+          <input type="text" id="probe-model-custom" placeholder="手动输入当前通道的模型 ID" hidden>
+        </div>
+      </div>
+
+      <div class="action-bar">
+        <button type="button" class="btn primary" id="btn-dubias">Dubias 顺序抽测 3 组</button>
+        <button type="button" class="btn secondary" id="btn-modelbank">ModelBank 双库抽测</button>
+        <button type="button" class="btn danger" id="btn-stop" hidden>停止抽测</button>
+      </div>
+      <p class="tiny-note" id="probe-mode-note">逐组新建独立对话发送 3 道纯数字题（互不共享上下文，组间间隔 1.5–2.5 秒），绝不发送聊天正文。</p>
+    </section>
+
+    <!-- 双库对比与候选分布 -->
+    <section class="card" id="result-card" hidden>
+      <div class="card-head">
+        <h2 id="result-title">双库对照结果</h2>
+        <div class="card-actions">
+          <button type="button" class="btn-xs" id="btn-recheck" hidden>ModelBank 复核</button>
+          <button type="button" class="btn-xs" id="btn-copy-bank-reply" hidden>复制回复 JSON</button>
+          <button type="button" class="btn-xs" id="btn-latest" hidden>回到最近</button>
+        </div>
+      </div>
+
+      <div class="dual-grid">
+        <div class="lib-tile">
+          <div class="lib-head">
+            <span class="lib-name">Dubias</span>
+            <span class="lib-rank" id="cmp-dubias-target">—</span>
+          </div>
+          <div class="lib-winner" id="cmp-dubias-winner">—</div>
+          <div class="lib-conf" id="cmp-dubias-conf">—</div>
+        </div>
+        <div class="lib-tile">
+          <div class="lib-head">
+            <span class="lib-name">ModelBank</span>
+            <span class="lib-rank" id="cmp-bank-target">—</span>
+          </div>
+          <div class="lib-winner" id="cmp-bank-winner">此批未测</div>
+          <div class="lib-conf" id="cmp-bank-conf">—</div>
+        </div>
+      </div>
+
+      <div class="detail-note" id="result-detail" hidden></div>
+      <div class="bars-wrap" id="ranked-bars"></div>
+    </section>
+
+    <!-- 三组数字样本与本地离线计分 -->
+    <section class="card">
+      <div class="card-head">
+        <h2>数字样本 &amp; 离线计分</h2>
+        <div class="card-actions">
+          <button type="button" class="btn-xs" id="btn-toggle-raw" hidden>看原始数字</button>
+          <button type="button" class="btn-xs" id="btn-clear-samples">清空</button>
+          <button type="button" class="btn-xs accent" id="btn-score-manual">本地计分 · 0 额度</button>
+        </div>
+      </div>
+
+      <div class="samples-list">
+        <div class="sample-box">
+          <div class="sample-head">
+            <span>第 1 组 <em id="sample-meta-0"></em></span>
+            <button type="button" class="link-btn" data-copy-slot="0">复制</button>
+          </div>
+          <textarea id="sample-0" rows="2" placeholder="粘贴第 1 组纯数字序列（80–1000 个 1–355 整数）"></textarea>
+        </div>
+        <div class="sample-box">
+          <div class="sample-head">
+            <span>第 2 组 <em id="sample-meta-1"></em></span>
+            <button type="button" class="link-btn" data-copy-slot="1">复制</button>
+          </div>
+          <textarea id="sample-1" rows="2" placeholder="粘贴第 2 组纯数字序列（3 组齐全才给校准置信度）"></textarea>
+        </div>
+        <div class="sample-box">
+          <div class="sample-head">
+            <span>第 3 组 <em id="sample-meta-2"></em></span>
+            <button type="button" class="link-btn" data-copy-slot="2">复制</button>
+          </div>
+          <textarea id="sample-2" rows="2" placeholder="粘贴第 3 组纯数字序列（可选）"></textarea>
+        </div>
+      </div>
+
+      <details class="extra-tools">
+        <summary>手工单题测当前对话 / 导入 ModelBank 离线题组</summary>
+        <div class="extra-body">
+          <div class="extra-row">
+            <button type="button" class="btn-xs" id="btn-gen-prompt">复制 1 道随机取样题</button>
+            <span class="tiny-note">粘贴到任意聊天中，将纯数字回复贴回上方第 1 组后点「本地计分」</span>
+          </div>
+          <div class="extra-col">
+            <textarea id="bank-task-input" rows="3" placeholder="粘贴 ModelBank 官网「精准 · 3 题 → 交给 Agent」的离线任务全文"></textarea>
+            <button type="button" class="btn-xs secondary" id="btn-run-bank-task">按离线题组顺序抽测 3 组</button>
+          </div>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <!-- Tab 2: 历史记录 -->
+  <section class="tab-panel" id="tab-history">
+    <div class="card">
+      <div class="card-head">
+        <h2>最近 30 批抽检记录</h2>
+        <button type="button" class="btn-xs danger-ghost" id="btn-clear-history">清空历史</button>
+      </div>
+      <div id="history-list" class="history-list"></div>
+      <p id="history-empty" class="empty-tip">暂无抽检记录，发起一次抽测后将自动保存在这里。</p>
+    </div>
+  </section>
+
+  <!-- Tab 3: 设置与环境 -->
+  <section class="tab-panel" id="tab-settings">
+    <div class="card">
+      <div class="card-head">
+        <h2>本机环境与活跃 Agent</h2>
+        <button type="button" class="btn-xs" id="btn-refresh-env">重新检测</button>
+      </div>
+      <div id="env-grid" class="env-grid"></div>
+      <div id="agents-box" class="agents-box"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Dubias 参考库与会话清理</h2>
+        <button type="button" class="btn-xs accent" id="btn-update-bank">立即检查更新</button>
+      </div>
+      <div class="bank-meta-grid">
+        <div class="bank-kv"><span class="bank-k">库构建日期</span><strong id="bank-built-at">—</strong></div>
+        <div class="bank-kv"><span class="bank-k">收录模型</span><strong id="bank-models-count">—</strong></div>
+        <div class="bank-kv"><span class="bank-k">上次检查</span><strong id="bank-checked-at">—</strong></div>
+        <div class="bank-kv"><span class="bank-k">更新状态</span><strong id="bank-update-msg">就绪</strong></div>
+      </div>
+      <div class="form-row inline-select">
+        <span>定期自动更新周期</span>
+        <select id="set-bank-interval">
+          <option value="0">关闭定期更新</option>
+          <option value="24">每 24 小时（推荐）</option>
+          <option value="72">每 3 天</option>
+          <option value="168">每 7 天</option>
+        </select>
+      </div>
+      <label class="switch-row">
+        <div>
+          <div>抽测后自动清理 CLI 对话记录</div>
+          <div class="tiny-note" style="margin-top:2px">Codex 启用 --ephemeral 不落盘；Antigravity 测完精准删除本次测试对话</div>
+        </div>
+        <input type="checkbox" class="switch" id="set-auto-clean">
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>API 与代理设置</h2>
+      </div>
+      <div class="form-row">
+        <label class="field">
+          <span class="field-title">HTTP API 基址（仅 HTTP API 通道）</span>
+          <input type="text" id="set-api-base" placeholder="https://api.openai.com/v1">
+        </label>
+      </div>
+      <div class="form-row two-col">
+        <label class="field">
+          <span class="field-title">API 协议</span>
+          <select id="set-api-kind">
+            <option value="responses">OpenAI Responses</option>
+            <option value="chat_completions">OpenAI Chat Completions</option>
+            <option value="messages">Anthropic Messages</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-title">抽检 HTTP 代理（可选）</span>
+          <input type="text" id="set-proxy" placeholder="http://127.0.0.1:7897">
+        </label>
+      </div>
+      <div class="form-row">
+        <label class="field">
+          <div class="field-label-row">
+            <span class="field-title">HTTP API Key（加密存于系统密钥链）</span>
+            <span class="field-hint" id="api-key-status">未保存</span>
+          </div>
+          <div class="inline-group">
+            <input type="password" id="set-api-key" placeholder="输入新 API Key 后点保存">
+            <button type="button" class="btn-xs accent" id="btn-save-key">保存 Key</button>
+          </div>
+        </label>
+      </div>
+      <div class="action-bar">
+        <button type="button" class="btn primary" id="btn-save-net">保存网络与通道设置</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>自动抽检（默认全部关闭）</h2>
+        <button type="button" class="btn-xs danger-ghost" id="btn-auto-off">全部关闭</button>
+      </div>
+      <p class="tiny-note">开启后会在后台顺序发起独立请求，消耗对应账号或 API 额度。</p>
+      <label class="switch-row">
+        <span>每日首轮自动抽检</span>
+        <input type="checkbox" class="switch" id="set-auto-daily">
+      </label>
+      <label class="switch-row">
+        <span>新会话首轮自动抽检</span>
+        <input type="checkbox" class="switch" id="set-auto-session">
+      </label>
+      <label class="switch-row">
+        <span>Dubias 存疑/不一致时自动 ModelBank 复核</span>
+        <input type="checkbox" class="switch" id="set-auto-recheck">
+      </label>
+      <div class="form-row inline-num">
+        <span>每轮结束随机抽检概率（0–100%）</span>
+        <input type="number" id="set-auto-random" min="0" max="100" value="0">
+      </div>
+      <div class="action-bar">
+        <button type="button" class="btn secondary" id="btn-save-auto">保存自动抽检规则</button>
+      </div>
+    </div>
+
+    <p class="tiny-note footer-credit">
+      指纹算法基于开源项目 Dubias (lmfpd · MIT)，双库判定参考 Astra Take Me Away（MIT）。排名仅反映独立采样在参考库内的相对相似度，仅供参考。
+    </p>
+  </section>
+</body>
+</html>
