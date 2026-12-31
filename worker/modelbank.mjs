@@ -359,7 +359,7 @@ export async function openModelBankSession({ proxy = '', target = '', signal = n
       if (signal?.aborted) throw new Error(BANK_ERRORS.cancelled)
       await cdp.send('Page.navigate', { url: MODEL_BANK_URL })
       const ok = await cdp.waitUntil(
-        `document.readyState !== 'loading' && (document.body?.innerText || '').includes('交给 Agent')`,
+        `document.readyState === 'complete' && (document.body?.innerText || '').includes('交给 Agent')`,
         attempt === 0 ? 15000 : 25000,
         signal,
       )
@@ -375,32 +375,57 @@ export async function openModelBankSession({ proxy = '', target = '', signal = n
     if (!loaded) throw new Error(BANK_ERRORS.page)
 
     onPhase?.('正在从 ModelBank 获取 3 道原题')
-    // 选择「精准 · 3 题」并点击「交给 Agent」
-    await cdp.evalJs(`(() => {
-      const radios = [...document.querySelectorAll('[role="radio"], input[type="radio"], button')];
-      const precise = radios.find(el => /精准.*3/.test(el.textContent || el.getAttribute('aria-label') || ''));
-      if (precise) precise.click();
-      const all = [...document.querySelectorAll('button, [role="tab"], a, span, div')];
-      const agentTab = all.find(el => (el.textContent || '').trim() === '交给 Agent');
-      if (agentTab) agentTab.click();
-      return true;
-    })()`)
+    const selectPreciseAgent = () =>
+      cdp.evalJs(`(() => {
+        const radios = [...document.querySelectorAll('[role="radio"], input[type="radio"], button')];
+        const precise = radios.find(el => /精准.*3/.test(el.textContent || el.getAttribute('aria-label') || ''));
+        if (precise) precise.click();
+        const all = [...document.querySelectorAll('button, [role="tab"], a, span, div')];
+        const agentTab = all.find(el => (el.textContent || '').trim() === '交给 Agent');
+        if (agentTab) agentTab.click();
+        return true;
+      })()`)
 
-    const dlBtnReady = await cdp.waitUntil(
-      `[...document.querySelectorAll('button')].some(b => (b.textContent || '').trim() === '下载离线任务')`,
-      12000,
+    const clickDownload = () =>
+      cdp.evalJs(`(() => {
+        const btn = [...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '下载离线任务' && !b.disabled);
+        if (btn) { btn.click(); return true; }
+        return false;
+      })()`)
+
+    // 选择「精准 · 3 题」并点击「交给 Agent」，等待前端水合并切到 3 题态
+    await selectPreciseAgent()
+    let dlBtnReady = await cdp.waitUntil(
+      `(() => {
+        const btns = [...document.querySelectorAll('button')];
+        return btns.some(b => (b.textContent || '').trim() === '下载离线任务' && !b.disabled) &&
+               btns.some(b => (b.textContent || '').trim() === '第 3 题');
+      })()`,
+      3000,
       signal,
     )
+    if (!dlBtnReady) {
+      // 若首次点击时前端事件监听器尚未挂载完成，再补点一次并等待就绪
+      await selectPreciseAgent()
+      dlBtnReady = await cdp.waitUntil(
+        `(() => {
+          const btns = [...document.querySelectorAll('button')];
+          return btns.some(b => (b.textContent || '').trim() === '下载离线任务' && !b.disabled) &&
+                 btns.some(b => (b.textContent || '').trim() === '第 3 题');
+        })()`,
+        10000,
+        signal,
+      )
+    }
     if (!dlBtnReady) throw new Error(BANK_ERRORS.task)
 
-    await cdp.evalJs(`(() => {
-      const btn = [...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '下载离线任务');
-      if (btn) btn.click();
-    })()`)
+    await clickDownload()
 
-    // 等待离线任务文件下载完成
+    // 等待离线任务文件下载完成（若 2.5s 内无文件落地，自动补点最多 2 次）
     let taskText = ''
-    const dlDeadline = Date.now() + 15000
+    const dlStart = Date.now()
+    const dlDeadline = dlStart + 15000
+    let dlClicks = 1
     while (Date.now() < dlDeadline) {
       if (signal?.aborted) throw new Error(BANK_ERRORS.cancelled)
       const files = await fsp.readdir(downloadDir).catch(() => [])
@@ -412,6 +437,10 @@ export async function openModelBankSession({ proxy = '', target = '', signal = n
           taskText = await fsp.readFile(full, 'utf8')
           break
         }
+      }
+      if (!files.length && dlClicks < 3 && Date.now() - dlStart >= dlClicks * 2500) {
+        dlClicks++
+        await clickDownload().catch(() => {})
       }
       await sleep(200)
     }

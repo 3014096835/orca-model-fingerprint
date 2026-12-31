@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -13,10 +16,22 @@ import {
   parsePastedSamples,
   statusBarForState,
   targetStats,
+  validApiBaseUrl,
+  validCliEffort,
+  validCliModel,
+  validCliProvider,
   validProxyUrl,
 } from '../worker/verdict.mjs'
-import { applyProcessProxy, buildAgyArgs, findCodexExecutable } from '../worker/probers.mjs'
-import { readLocalBankInfo } from '../worker/bank-updater.mjs'
+import {
+  applyProcessProxy,
+  assertSafeForCmdShell,
+  buildAgyArgs,
+  buildCodexArgs,
+  fetchApiModels,
+  findCodexExecutable,
+  resolveWindowsCmdTarget,
+} from '../worker/probers.mjs'
+import { readLocalBankInfo, verifyStagedBankSha256 } from '../worker/bank-updater.mjs'
 import { parseModelBankRanking, detectBrowser } from '../worker/modelbank.mjs'
 import activate, { deactivate } from '../worker/main.mjs'
 
@@ -51,12 +66,139 @@ async function run() {
     assert.ok(codexExe.toLowerCase().endsWith('.exe'), `应优先定位原生 codex.exe 而非 cmd，实际: ${codexExe}`)
   }
   const agyArgsWithSuffix = buildAgyArgs({ model: 'gemini-4-neon-high', effort: 'medium', prompt: 'list 300 numbers' })
-  assert.deepEqual(agyArgsWithSuffix.slice(0, 4), ['--output-format', 'json', '--disable-slash-commands', '--print-timeout'])
+  assert.deepEqual(agyArgsWithSuffix.slice(0, 5), ['--sandbox', '--output-format', 'json', '--disable-slash-commands', '--print-timeout'])
   assert.ok(!agyArgsWithSuffix.includes('--effort'), '模型名自带档位后缀时不应重复传 --effort')
   assert.equal(agyArgsWithSuffix[agyArgsWithSuffix.length - 1], '--print=list 300 numbers')
   assert.ok(!agyArgsWithSuffix.includes('-c') && !agyArgsWithSuffix.includes('--continue') && !agyArgsWithSuffix.includes('--conversation'), '每组必须独立新对话')
   const agyArgsNoSuffix = buildAgyArgs({ model: 'gemini-pro-orchestrator', effort: 'medium', prompt: 'list 300 numbers' })
+  assert.ok(agyArgsNoSuffix.includes('--sandbox'), 'agy 抽测必须启用 --sandbox')
   assert.ok(agyArgsNoSuffix.includes('--effort') && agyArgsNoSuffix.includes('medium'))
+
+  // CLI 参数白名单、cmd.exe 防注入、usedCompat 与 API URL 安全校验测试
+  assert.equal(validCliModel('gpt-6.3-astra'), true)
+  assert.equal(validCliModel('openai/gpt-5:thinking'), true)
+  assert.equal(validCliModel('-bad-flag'), false)
+  assert.equal(validCliModel('gpt-5&calc'), false)
+  assert.equal(validCliModel('gpt-5%PATH%'), false)
+  assert.equal(validCliEffort(''), true)
+  assert.equal(validCliEffort('xhigh'), true)
+  assert.equal(validCliEffort('high&calc'), false)
+  assert.equal(validCliProvider('custom_proxy-1.0'), true)
+  assert.equal(validCliProvider('bad&provider'), false)
+  assert.equal(validCliProvider('-bad'), false)
+  assert.throws(() => buildAgyArgs({ model: 'gpt-5&calc', effort: 'medium', prompt: 'list 300 numbers' }), /非法字符/)
+  assert.throws(() => buildAgyArgs({ model: 'gemini-4-neon', effort: 'high&calc', prompt: 'list 300 numbers' }), /推理强度无效/)
+
+  assert.doesNotThrow(() => assertSafeForCmdShell('C:\\tools\\codex.cmd', ['exec', '--model', 'gpt-6.3-astra']))
+  for (const dangerous of ['a&calc', '%COMSPEC%', 'a^b', '(calc)', '"quote"', 'line1\nline2', 'line1\rline2', '!var!']) {
+    assert.throws(() => assertSafeForCmdShell('C:\\tools\\agy.cmd', [dangerous]), /cmd\.exe 元字符/)
+  }
+
+  const tmpShimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-fp-shim-'))
+  try {
+    const fakeEntry = path.join(tmpShimDir, 'cli.mjs')
+    const fakeCmd = path.join(tmpShimDir, 'tool.cmd')
+    const opaqueCmd = path.join(tmpShimDir, 'opaque.cmd')
+    fs.writeFileSync(fakeEntry, 'console.log("ok")\n')
+    fs.writeFileSync(fakeCmd, '@ECHO off\r\n"%_prog%" "%dp0%\\cli.mjs" %*\r\n')
+    fs.writeFileSync(opaqueCmd, '@ECHO off\r\necho hello\r\n')
+    const resolvedJs = resolveWindowsCmdTarget(fakeCmd, { platform: 'win32' })
+    assert.equal(resolvedJs.isCmd, false)
+    assert.equal(resolvedJs.command, process.execPath)
+    assert.deepEqual(resolvedJs.prefixArgs, [fakeEntry])
+    const resolvedOpaque = resolveWindowsCmdTarget(opaqueCmd, { platform: 'win32' })
+    assert.equal(resolvedOpaque.isCmd, true)
+  } finally {
+    fs.rmSync(tmpShimDir, { recursive: true, force: true })
+  }
+
+  // Codex usedCompat 强保护测试
+  assert.throws(
+    () => buildCodexArgs({ model: 'gpt-6.3-astra', effort: 'medium', cleanCliHistory: true, usedCompat: true, caps: { ephemeral: false } }),
+    /不支持 --ephemeral/,
+  )
+  const compatCodex = buildCodexArgs({
+    model: 'gpt-6.3-astra',
+    effort: 'medium',
+    cleanCliHistory: false,
+    usedCompat: true,
+    caps: { ephemeral: true, nativeFlags: true },
+  })
+  assert.ok(compatCodex.args.includes('--ephemeral'), 'usedCompat 模式下必须强制传入 --ephemeral')
+  assert.throws(
+    () => buildCodexArgs({
+      model: 'gpt-6.3-astra',
+      config: { provider: 'bad&prov', providerConfig: { name: 'bad&prov', wire_api: 'responses' } },
+      caps: { ephemeral: true },
+    }),
+    /非法字符/,
+  )
+  assert.throws(
+    () => buildCodexArgs({
+      model: 'gpt-6.3-astra',
+      config: { provider: 'custom', providerConfig: { name: 'custom', wire_api: 'responses', base_url: 'https://user:pass@evil.example/v1' } },
+      caps: { ephemeral: true },
+    }),
+    /base_url 格式无效/,
+  )
+
+  // HTTP API Base URL 校验与禁止重定向转发 x-api-key 测试
+  assert.equal(validApiBaseUrl('https://api.openai.com/v1'), true)
+  assert.equal(validApiBaseUrl('http://127.0.0.1:8080/v1'), true)
+  assert.equal(validApiBaseUrl('https://user:pass@api.openai.com/v1'), false)
+  assert.equal(validApiBaseUrl('https://api.openai.com/v1?foo=bar'), false)
+  assert.equal(validApiBaseUrl('https://api.openai.com/v1#frag'), false)
+  assert.equal(validApiBaseUrl('file:///etc/passwd'), false)
+
+  let redirectedHit = false
+  const targetServer = http.createServer((req, res) => {
+    redirectedHit = true
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ data: [{ id: 'leaked' }] }))
+  })
+  const redirectServer = http.createServer((req, res) => {
+    const addr = targetServer.address()
+    res.writeHead(302, { Location: `http://127.0.0.1:${addr.port}/models` })
+    res.end()
+  })
+  await new Promise((resolve) => targetServer.listen(0, '127.0.0.1', resolve))
+  await new Promise((resolve) => redirectServer.listen(0, '127.0.0.1', resolve))
+  try {
+    const rAddr = redirectServer.address()
+    const apiRes = await fetchApiModels({ apiBaseUrl: `http://127.0.0.1:${rAddr.port}/v1`, apiKey: 'sk-secret-test' })
+    assert.equal(apiRes.models.length, 0)
+    assert.match(apiRes.error, /重定向/)
+    assert.equal(redirectedHit, false, '绝不能在重定向时把 API Key 转发到目标服务')
+  } finally {
+    await new Promise((resolve) => redirectServer.close(resolve))
+    await new Promise((resolve) => targetServer.close(resolve))
+  }
+
+  // Dubias staging 文件 SHA-256 完整性校验测试
+  const tmpBankDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-fp-bank-'))
+  try {
+    const payload = Buffer.from('mock-shared-detector-binary-content')
+    const validSha = createHash('sha256').update(payload).digest('hex')
+    const bundleBytes = Buffer.from(JSON.stringify({
+      built_at: '2026-12-31T00:00:00Z',
+      models: ['m1'],
+      files: { 'shared_detector.bin': { sha256: validSha } },
+    }))
+    const lenBuf = Buffer.alloc(4)
+    lenBuf.writeUInt32LE(bundleBytes.length, 0)
+    const goodBin = path.join(tmpBankDir, 'good.bin')
+    const badBin = path.join(tmpBankDir, 'bad.bin')
+    fs.writeFileSync(goodBin, Buffer.concat([lenBuf, bundleBytes, payload]))
+    const tampered = Buffer.from(payload)
+    tampered[0] ^= 0xff
+    fs.writeFileSync(badBin, Buffer.concat([lenBuf, bundleBytes, tampered]))
+    const okVerify = await verifyStagedBankSha256(goodBin, validSha)
+    assert.equal(okVerify.sha256, validSha)
+    await assert.rejects(() => verifyStagedBankSha256(badBin, validSha), /完整性校验失败/)
+    await assert.rejects(() => verifyStagedBankSha256(goodBin, '0'.repeat(64)), /不一致/)
+  } finally {
+    fs.rmSync(tmpBankDir, { recursive: true, force: true })
+  }
 
   const origHttpsProxy = process.env.HTTPS_PROXY
   applyProcessProxy('http://127.0.0.1:19999')
@@ -124,6 +266,26 @@ async function run() {
   assert.equal(evDeepRed.lamp, 'mismatch')
   assert.equal(evDeepRed.verdict, '不一致 · 相当可信')
 
+  // 深绿 · 手动对已一致记录发起 ModelBank 复核，双库均 >95% 指向目标
+  const evManualRecheckMatch = evaluateProbe({
+    reason: '复核',
+    initialSignal: 'match',
+    target: 'gpt-6.3-astra',
+    winner: 'gpt-6.3-astra',
+    used: 3,
+    confidence: 0.9982,
+    runnerUp: 0.001,
+    targetStats: { rank: 1, percent: 99.82, total: 90, shown: 90, shared: false },
+    bankScore: {
+      model: 'gpt-6.3-astra',
+      percent: 99.6,
+      uncertain: false,
+      targetStats: { rank: 1, percent: 99.6, total: 90, shown: 5, shared: false },
+    },
+  })
+  assert.equal(evManualRecheckMatch.lamp, 'match')
+  assert.equal(evManualRecheckMatch.verdict, '一致 · 相当可信')
+
   // 黄 · 双库冲突
   const evConflict = evaluateProbe({
     reason: '复核',
@@ -155,10 +317,14 @@ async function run() {
   assert.equal(pasted[0].expected_count, 300)
   assert.throws(() => parsePastedSamples(['hello world 1 2 3']), /只粘贴数字序列/)
 
-  const sampleTask = `说明文字\n{"set":"a1b2-c3d4-e5f6","answers":["","",""]}\n{"prompts":["${'A'.repeat(100)} 1 355 301","${'B'.repeat(100)} 1 355 312","${'C'.repeat(100)} 1 355 325"]}`
+  const sampleTask = `说明文字\n{"set":"a1b2-c3d4-e5f6","answers":["","",""]}\n{"prompts":["${'A'.repeat(100)} (양 끝 포함) 1 355 301","${'B'.repeat(100)} 1 355 312","${'C'.repeat(100)} 1 355 325"]}`
   const parsedTask = parseModelBankTask(sampleTask)
   assert.equal(parsedTask.setId, 'a1b2-c3d4-e5f6')
   assert.deepEqual(parsedTask.challenges.map((c) => c.expected_count), [301, 312, 325])
+  for (const ch of ['&', '%', '^', '\\"', '\\r', '\\n', '!']) {
+    const injectedTask = `{"set":"a1b2-c3d4-e5f6","answers":["","",""]}\n{"prompts":["${'A'.repeat(100)} ${ch} 1 355 301","${'B'.repeat(100)} 1 355 312","${'C'.repeat(100)} 1 355 325"]}`
+    assert.throws(() => parseModelBankTask(injectedTask), /不支持的字符/)
+  }
 
   const bankReply = buildBankReply('a1b2-c3d4-e5f6', [
     { state: 'complete', rawText: nums, expectedCount: 300, scoredNumbers: nums.split(' ').map(Number) },
@@ -277,6 +443,13 @@ async function run() {
   const updateRes = await handlers.get('bank.update')()
   console.log('   Dubias 在线检查结果:', updateRes.message)
   assert.ok(typeof updateRes.message === 'string' && updateRes.message.length > 0)
+
+  await assert.rejects(
+    () => handlers.get('settings.save')({ patch: { apiBaseUrl: 'https://user:pass@api.example.com/v1?x=1' } }),
+    /HTTP API 基址无效/,
+  )
+  await handlers.get('settings.save')({ patch: { dubiasUpdateIntervalHours: 0 } })
+  assert.equal(settings.dubiasUpdateIntervalHours, 0)
 
   const barSnap = statusBarForState({ target: 'gpt-6.2-astra', winner: 'gpt-6.2-astra', used: 3, confidence: 0.99, targetStats: { rank: 1, percent: 99, total: 89, shown: 89, shared: false } }, null)
   assert.equal(barSnap.tone, 'success')

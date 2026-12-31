@@ -12,12 +12,20 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { parseNumbers, requestSample } from './vendor/lmfpd-sdk.mjs'
-import { extractModelEffort, validProxyUrl } from './verdict.mjs'
+import {
+  extractModelEffort,
+  validApiBaseUrl,
+  validCliEffort,
+  validCliModel,
+  validCliProvider,
+  validProxyUrl,
+} from './verdict.mjs'
 
 const execFileAsync = promisify(execFile)
 const REQUEST_TIMEOUT_MS = 180_000
 const IS_WIN = process.platform === 'win32'
 const VALID_CODEX_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+const CMD_META_RE = /[&|%<>^()"\r\n!\x00-\x1f]/
 
 const INITIAL_ENV_PROXY = {
   HTTP_PROXY: process.env.HTTP_PROXY,
@@ -195,9 +203,11 @@ export function findAgyExecutable() {
   const home = os.homedir()
   const candidates = IS_WIN
     ? [
-        findInPath(['agy.exe', 'agy.cmd']),
+        // 优先原生 agy.exe，避免命中 cmd.exe 包装脚本
+        findInPath(['agy.exe']),
         path.join(localAppData, 'agy', 'bin', 'agy.exe'),
         path.join(home, '.local', 'bin', 'agy.exe'),
+        findInPath(['agy.cmd']),
       ]
     : [
         findInPath(['agy']),
@@ -206,6 +216,63 @@ export function findAgyExecutable() {
         '/usr/local/bin/agy',
       ]
   return candidates.find(fileExists) || null
+}
+
+/**
+ * 在 Windows 上解析 .cmd/.bat shim 背后的原生 .exe 或 Node JS 入口，避免经过 cmd.exe。
+ */
+export function resolveWindowsCmdTarget(executable, { platform = process.platform } = {}) {
+  const isWin = platform === 'win32'
+  if (!isWin || !/\.(cmd|bat)$/i.test(String(executable || ''))) {
+    return { command: executable, prefixArgs: [], isCmd: false }
+  }
+  try {
+    const stat = fs.statSync(executable)
+    if (stat.isFile() && stat.size > 0 && stat.size <= 64 * 1024) {
+      const content = fs.readFileSync(executable, 'utf8')
+      const baseDir = path.dirname(executable)
+      // 匹配 npm/yarn/pnpm 生成的 shim："%~dp0\...\entry.js" 或 "%dp0%\...\entry.mjs"
+      const jsMatch = content.match(/["']%(?:~dp0|dp0)%[\\/]([^"'\r\n]+?\.(?:m?js|cjs))["']/i)
+      if (jsMatch) {
+        const scriptPath = path.resolve(baseDir, jsMatch[1].replace(/[\\/]+/g, path.sep))
+        if (fileExists(scriptPath)) {
+          return { command: process.execPath, prefixArgs: [scriptPath], isCmd: false }
+        }
+      }
+      // 匹配指向同目录或相对路径原生 .exe 的薄封装脚本
+      const exeMatch = content.match(/["']%(?:~dp0|dp0)%[\\/]([^"'\r\n]+?\.exe)["']/i)
+      if (exeMatch) {
+        const exePath = path.resolve(baseDir, exeMatch[1].replace(/[\\/]+/g, path.sep))
+        if (fileExists(exePath)) {
+          return { command: exePath, prefixArgs: [], isCmd: false }
+        }
+      }
+    }
+  } catch {}
+  return { command: executable, prefixArgs: [], isCmd: true }
+}
+
+/**
+ * 校验准备传给 Windows cmd.exe /c 的可执行路径与参数，杜绝任何 shell 元字符注入。
+ */
+export function assertSafeForCmdShell(executable, args = []) {
+  if (CMD_META_RE.test(String(executable || ''))) {
+    throw new ProbeFailure('配置异常', '可执行文件路径包含不安全的命令行元字符，已阻止执行。')
+  }
+  for (const arg of args) {
+    if (CMD_META_RE.test(String(arg ?? ''))) {
+      throw new ProbeFailure('配置异常', 'CLI 参数包含不安全的 cmd.exe 元字符，已阻止执行。')
+    }
+  }
+}
+
+async function execCli(executable, args, options = {}) {
+  const target = resolveWindowsCmdTarget(executable)
+  if (target.isCmd) {
+    assertSafeForCmdShell(target.command, args)
+    return execFileAsync('cmd.exe', ['/c', target.command, ...args], options)
+  }
+  return execFileAsync(target.command, [...target.prefixArgs, ...args], options)
 }
 
 /**
@@ -277,12 +344,7 @@ async function getCodexCapabilities(executable) {
   if (codexCapabilitiesCache.has(executable)) return codexCapabilitiesCache.get(executable)
   const caps = { nativeFlags: false, ephemeral: false, noReadMemories: false }
   try {
-    const isCmd = IS_WIN && /\.(cmd|bat)$/i.test(executable)
-    const { stdout } = await execFileAsync(
-      isCmd ? 'cmd.exe' : executable,
-      isCmd ? ['/c', executable, 'exec', '--help'] : ['exec', '--help'],
-      { timeout: 5000, windowsHide: true },
-    )
+    const { stdout } = await execCli(executable, ['exec', '--help'], { timeout: 5000, windowsHide: true })
     caps.nativeFlags = /^\s*--web-search\s/m.test(stdout) && /^\s*--effort\s/m.test(stdout)
     caps.ephemeral = /^\s*--ephemeral\b/m.test(stdout)
     caps.noReadMemories = /^\s*--no-read-memories\b/m.test(stdout)
@@ -317,11 +379,35 @@ async function createIsolatedCodexHome(codexHome, tempRoot) {
   }
 }
 
-function spawnCollected(executable, args, { cwd, env, stdinText, timeoutMs, signal, onLine }) {
+function spawnCollected(executable, args, { cwd, env, stdinText, timeoutMs, signal, onLine, forbidCmdShell = false }) {
   return new Promise((resolve) => {
-    const isCmd = IS_WIN && /\.(cmd|bat)$/i.test(executable)
-    const cmd = isCmd ? 'cmd.exe' : executable
-    const finalArgs = isCmd ? ['/c', executable, ...args] : args
+    const target = resolveWindowsCmdTarget(executable)
+    if (target.isCmd) {
+      if (forbidCmdShell) {
+        return resolve({
+          code: null,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          cancelled: false,
+          spawnError: '出于安全限制，不支持在 Windows 上经由 cmd.exe 包装脚本传递抽检提示词，请安装原生可执行文件。',
+        })
+      }
+      try {
+        assertSafeForCmdShell(target.command, args)
+      } catch (err) {
+        return resolve({
+          code: null,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          cancelled: false,
+          spawnError: err?.message || 'CLI 参数包含不安全的 cmd.exe 元字符。',
+        })
+      }
+    }
+    const cmd = target.isCmd ? 'cmd.exe' : target.command
+    const finalArgs = target.isCmd ? ['/c', target.command, ...args] : [...target.prefixArgs, ...args]
 
     const child = spawn(cmd, finalArgs, {
       cwd,
@@ -420,11 +506,26 @@ function classifyCliError(details, target) {
   return new ProbeFailure('无有效排名', details ? String(details).slice(0, 220) : '未取得有效数字样本。')
 }
 
-async function runCodexOne({ executable, codexHome, config, model, effort, cleanCliHistory, challenge, proxy, signal, tempRoot, onProgress }) {
-  const { homeDir, usedCompat } = await createIsolatedCodexHome(codexHome, tempRoot)
-  const caps = await getCodexCapabilities(executable)
-  const native = caps.nativeFlags
+/**
+ * 构造并校验 Codex 隔离抽检参数；在符号链接降级复用托管目录（usedCompat）时强制要求 --ephemeral。
+ */
+export function buildCodexArgs({ config = {}, model, effort = '', cleanCliHistory = true, usedCompat = false, caps = {}, homeDir = '', tempRoot = '' }) {
+  const cleanModel = String(model || '').trim()
+  if (!validCliModel(cleanModel)) {
+    throw new ProbeFailure('配置异常', `目标模型 ID 包含非法字符：${cleanModel || '(空)'}`)
+  }
+  const cleanEffort = String(effort || '').trim().toLowerCase()
+  if (!validCliEffort(cleanEffort)) {
+    throw new ProbeFailure('配置异常', `抽检推理强度无效：${effort}`)
+  }
+  if (usedCompat && !caps.ephemeral) {
+    throw new ProbeFailure(
+      '参数不兼容',
+      '当前环境无法建立符号链接隔离目录，且本机 Codex CLI 不支持 --ephemeral；为避免向 Codex/Orca 运行目录写入测试会话已中止抽检，请升级 Codex CLI 或开启 Windows 开发者模式。',
+    )
+  }
 
+  const native = Boolean(caps.nativeFlags)
   const args = [
     'exec',
     '--strict-config',
@@ -436,31 +537,67 @@ async function runCodexOne({ executable, codexHome, config, model, effort, clean
     '--sandbox',
     'read-only',
     '--model',
-    model,
+    cleanModel,
     ...(native ? ['--web-search', 'disabled'] : ['-c', 'web_search="disabled"']),
   ]
-  if (cleanCliHistory && caps.ephemeral) args.push('--ephemeral')
+  if ((cleanCliHistory || usedCompat) && caps.ephemeral) args.push('--ephemeral')
   if (caps.noReadMemories) args.push('--no-read-memories')
-  if (effort) {
-    args.push(...(native ? ['--effort', effort] : ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`]))
+  if (cleanEffort) {
+    args.push(...(native ? ['--effort', cleanEffort] : ['-c', `model_reasoning_effort=${JSON.stringify(cleanEffort)}`]))
   }
   args.push('--no-subagents', '-c', 'features.shell_tool=false', '-c', 'features.plugins=false')
 
   const extraEnv = { CODEX_HOME: homeDir, TEMP: tempRoot, TMP: tempRoot }
   if (config.provider && config.provider !== 'openai' && config.providerConfig) {
+    const providerId = String(config.provider).trim()
+    if (!validCliProvider(providerId)) {
+      throw new ProbeFailure('配置异常', `Codex config.toml 中的 model_provider 包含非法字符：${providerId}`)
+    }
     const p = { ...config.providerConfig }
+    const wireApi = String(p.wire_api || 'responses').trim()
+    if (!validCliProvider(wireApi)) {
+      throw new ProbeFailure('配置异常', `Codex provider 的 wire_api 无效：${wireApi}`)
+    }
     const fields = []
-    if (p.name) fields.push(`name=${JSON.stringify(p.name)}`)
-    fields.push(`wire_api=${JSON.stringify(p.wire_api || 'responses')}`)
+    if (p.name) {
+      const pName = String(p.name).trim()
+      if (!validCliProvider(pName)) {
+        throw new ProbeFailure('配置异常', `Codex provider 名称包含非法字符：${pName}`)
+      }
+      fields.push(`name=${JSON.stringify(pName)}`)
+    }
+    fields.push(`wire_api=${JSON.stringify(wireApi)}`)
     if (typeof p.requires_openai_auth === 'boolean') fields.push(`requires_openai_auth=${p.requires_openai_auth}`)
-    if (p.base_url) fields.push(`base_url=${JSON.stringify(p.base_url)}`)
+    if (p.base_url) {
+      const pBaseUrl = String(p.base_url).trim()
+      if (!validApiBaseUrl(pBaseUrl)) {
+        throw new ProbeFailure('配置异常', `Codex provider 的 base_url 格式无效：${pBaseUrl}`)
+      }
+      fields.push(`base_url=${JSON.stringify(pBaseUrl)}`)
+    }
     if (p.env_key && process.env[p.env_key]) {
       fields.push(`env_key="ORCA_FP_PROVIDER_KEY"`)
       extraEnv.ORCA_FP_PROVIDER_KEY = process.env[p.env_key]
     }
-    args.push('-c', `model_provider=${JSON.stringify(config.provider)}`, '-c', `model_providers.${config.provider}={${fields.join(',')}}`)
+    args.push('-c', `model_provider=${JSON.stringify(providerId)}`, '-c', `model_providers.${providerId}={${fields.join(',')}}`)
   }
   args.push('-')
+  return { args, extraEnv }
+}
+
+async function runCodexOne({ executable, codexHome, config, model, effort, cleanCliHistory, challenge, proxy, signal, tempRoot, onProgress }) {
+  const { homeDir, usedCompat } = await createIsolatedCodexHome(codexHome, tempRoot)
+  const caps = await getCodexCapabilities(executable)
+  const { args, extraEnv } = buildCodexArgs({
+    config,
+    model,
+    effort,
+    cleanCliHistory,
+    usedCompat,
+    caps,
+    homeDir,
+    tempRoot,
+  })
 
   const env = cleanEnv(proxy, extraEnv)
   const startedAt = Date.now()
@@ -565,17 +702,28 @@ async function runCodexOne({ executable, codexHome, config, model, effort, clean
     scoredNumbers,
     elapsedMs: Date.now() - startedAt,
     usedCompat,
-    cleanedConversation: Boolean(cleanCliHistory && (caps.ephemeral || !usedCompat)),
+    cleanedConversation: Boolean((caps.ephemeral && (cleanCliHistory || usedCompat)) || (cleanCliHistory && !usedCompat)),
   }
 }
 
 export function buildAgyArgs({ model, effort, prompt }) {
-  // 使用 --output-format json 以拿到精确的 conversation_id（用于测试后精准删除）和纯净的 response 字段；
+  const cleanModel = String(model || '').trim()
+  if (cleanModel && !validCliModel(cleanModel)) {
+    throw new ProbeFailure('配置异常', `Antigravity 目标模型 ID 包含非法字符：${cleanModel}`)
+  }
+  const cleanEffort = String(effort || '').trim().toLowerCase()
+  if (!validCliEffort(cleanEffort)) {
+    throw new ProbeFailure('配置异常', `抽检推理强度无效：${effort}`)
+  }
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    throw new ProbeFailure('配置异常', '抽检提示词为空。')
+  }
+  // 使用 --sandbox 限制终端工具能力，--output-format json 以拿到精确的 conversation_id（用于测试后精准删除）和纯净的 response 字段；
   // 不传 --continue / --conversation，确保每组都是完全独立的新对话。
-  const args = ['--output-format', 'json', '--disable-slash-commands', '--print-timeout', '180s']
-  if (model) args.push('--model', model)
-  const embeddedEffort = extractModelEffort(model)
-  if (effort && !embeddedEffort) args.push('--effort', effort)
+  const args = ['--sandbox', '--output-format', 'json', '--disable-slash-commands', '--print-timeout', '180s']
+  if (cleanModel) args.push('--model', cleanModel)
+  const embeddedEffort = extractModelEffort(cleanModel)
+  if (cleanEffort && !embeddedEffort) args.push('--effort', cleanEffort)
   args.push(`--print=${prompt}`)
   return args
 }
@@ -584,12 +732,11 @@ async function deleteAgyConversation(executable, conversationId, proxy) {
   if (!conversationId || !UUID_RE.test(conversationId)) return false
   try {
     const env = cleanEnv(proxy)
-    const isCmd = IS_WIN && /\.(cmd|bat)$/i.test(executable)
-    await execFileAsync(
-      isCmd ? 'cmd.exe' : executable,
-      isCmd ? ['/c', executable, 'conversations', 'clean', '-y', conversationId] : ['conversations', 'clean', '-y', conversationId],
-      { timeout: 10_000, env, windowsHide: true },
-    )
+    await execCli(executable, ['conversations', 'clean', '-y', conversationId], {
+      timeout: 10_000,
+      env,
+      windowsHide: true,
+    })
     return true
   } catch {
     return false
@@ -607,6 +754,7 @@ async function runAgyOne({ executable, model, effort, cleanCliHistory, challenge
     stdinText: '',
     timeoutMs: REQUEST_TIMEOUT_MS,
     signal,
+    forbidCmdShell: true,
   })
 
   let conversationId = ''
@@ -692,6 +840,9 @@ async function runAgyOne({ executable, model, effort, cleanCliHistory, challenge
 }
 
 async function runApiOne({ apiBaseUrl, apiKind, apiKey, model, effort, proxy, challenge, signal }) {
+  if (!validApiBaseUrl(apiBaseUrl)) {
+    throw new ProbeFailure('配置异常', 'HTTP API 基址无效，请使用干净的 http:// 或 https:// 地址（不含凭据、查询参数或锚点）。')
+  }
   applyProcessProxy(proxy)
   const startedAt = Date.now()
   const sample = await requestSample(
@@ -968,7 +1119,7 @@ export async function fetchAgyModels(proxy = '') {
   }
   try {
     const env = cleanEnv(proxy)
-    const { stdout } = await execFileAsync(agyExe, ['models'], {
+    const { stdout } = await execCli(agyExe, ['models'], {
       timeout: 15000,
       env,
       windowsHide: true,
@@ -1008,6 +1159,14 @@ export async function fetchApiModels({ apiBaseUrl, apiKey, proxy = '' }) {
   if (!base) {
     return { models: [], source: 'api', syncedAt: Date.now(), error: '请先在「通道与设置」填写 HTTP API 基址。' }
   }
+  if (!validApiBaseUrl(base)) {
+    return {
+      models: [],
+      source: 'api',
+      syncedAt: Date.now(),
+      error: 'HTTP API 基址无效，仅支持干净的 http:// 或 https:// 地址（不含凭据、查询参数或锚点）。',
+    }
+  }
   if (!apiKey) {
     return { models: [], source: 'api', syncedAt: Date.now(), error: '请先在「通道与设置」保存 API Key。' }
   }
@@ -1021,6 +1180,7 @@ export async function fetchApiModels({ apiBaseUrl, apiKey, proxy = '' }) {
   try {
     const res = await fetch(url, {
       method: 'GET',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'x-api-key': apiKey,
@@ -1051,11 +1211,14 @@ export async function fetchApiModels({ apiBaseUrl, apiKey, proxy = '' }) {
       error: models.length ? '' : '接口未返回模型列表，可手动输入模型 ID。',
     }
   } catch (err) {
+    const isRedirect = /redirect/i.test(String(err?.message || '')) || /redirect/i.test(String(err?.cause?.message || ''))
     return {
       models: [],
       source: url,
       syncedAt: Date.now(),
-      error: `同步 API 模型列表失败：${err?.message || '网络异常'}`,
+      error: isRedirect
+        ? 'API 接口返回重定向，出于安全考虑已拒绝转发 API Key，请核对最终直连基址。'
+        : `同步 API 模型列表失败：${err?.message || '网络异常'}`,
     }
   } finally {
     clearTimeout(timer)

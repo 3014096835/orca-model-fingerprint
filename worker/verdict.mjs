@@ -14,6 +14,9 @@ export const MODEL_BANK_URL = 'https://modelbank.ai/zh/verify?mode=manual'
 const SET_ID_RE = /^[0-9a-fA-F]{1,8}(?:-[0-9a-fA-F]{1,8}){2}$/
 const NUMBER_TEXT_RE = /^[0-9\s,，、\[\];；]+$/
 const PROXY_URL_RE = /^http:\/\/(?:[a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:]+\]):[0-9]{1,5}$/
+const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/
+const SAFE_CLI_PROVIDER_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
+const SAFE_CLI_EFFORTS = new Set(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 
 export const RETRYABLE_STATUSES = new Set([
   '样本特征异常',
@@ -115,6 +118,51 @@ export function validProxyUrl(proxy) {
 }
 
 /**
+ * 校验自定义 HTTP API 基址：仅允许干净的 http(s) URL（不含凭据、查询参数、锚点或控制字符）。
+ */
+export function validApiBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false
+  const trimmed = rawUrl.trim()
+  if (!trimmed || /[\s?#\x00-\x1f]/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    if (!parsed.hostname) return false
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 校验传入子进程 CLI 的模型 ID，仅允许安全字符且不能以连字符开头（防参数注入）。
+ */
+export function validCliModel(model) {
+  if (typeof model !== 'string') return false
+  const trimmed = model.trim()
+  return Boolean(trimmed) && SAFE_CLI_MODEL_RE.test(trimmed)
+}
+
+/**
+ * 校验传入子进程 CLI 的推理档位。
+ */
+export function validCliEffort(effort) {
+  if (effort === undefined || effort === null) return true
+  if (typeof effort !== 'string') return false
+  return SAFE_CLI_EFFORTS.has(effort.trim().toLowerCase())
+}
+
+/**
+ * 校验 Codex config.toml 中的 provider / wire_api 等安全标识符。
+ */
+export function validCliProvider(provider) {
+  if (typeof provider !== 'string') return false
+  const trimmed = provider.trim()
+  return Boolean(trimmed) && SAFE_CLI_PROVIDER_RE.test(trimmed)
+}
+
+/**
  * 校验用户手动粘贴的 1–3 组数字样本。
  */
 export function parsePastedSamples(blocks) {
@@ -205,11 +253,13 @@ export function parseModelBankTask(text) {
   const challenges = []
   for (let i = 0; i < payload.prompts.length; i++) {
     const prompt = payload.prompts[i]
+    // 允许外语真实题面中的合法圆括号（如韩语 "(양 끝 포함)"）；
+    // 所有 prompt 在 agy 端禁止走 cmd.exe、codex 端走 stdin，且 isCmd 层有独立元字符硬拦截。
     if (
       typeof prompt !== 'string' ||
       prompt.length < 100 ||
       prompt.length > 1500 ||
-      /[<>{}\\/@=$`|]/.test(prompt)
+      /[<>{}\\/@=$`|&%^"\r\n!\x00-\x1f]/.test(prompt)
     ) {
       throw new Error(`第 ${i + 1} 题含不支持的字符或格式，未发起请求。`)
     }
@@ -346,12 +396,14 @@ export function evaluateProbe(rec) {
   let confidenceGrade = ''
   if (winner && used === PROBE_COUNT && target && confidence !== null && !decisionBlock) {
     if (reason === '复核') {
-      if (reviewed && (rec.initialSignal === 'uncertain' || rec.initialSignal === 'mismatch')) {
+      if (reviewed) {
         if (!modelsMatch(decisionModel, target)) {
           if (targetStat && targetStat.rank) {
             confidenceGrade = rec.initialSignal === 'mismatch' ? '相当可信' : '较为可信'
           }
         } else {
+          // 手动对已一致记录发起复核，或对存疑记录复核通过且双库一致 >95% 时，均应判为相当可信
+          // （若首测为 mismatch 而复核变 match，已在上面的 conflict 中判为「两次抽检冲突」）
           confidenceGrade = '相当可信'
         }
       }

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "model-fingerprint",
   "name": "模型指纹 · Model Fingerprint",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "在 Orca 中基于 Dubias (lmfpd) 与 ModelBank 交叉复核测量大语言模型数字行为指纹，提供底部状态栏判定灯、右侧指纹面板、多通道顺序独立抽检（Codex / Antigravity / HTTP API）、Dubias 参考库定期热更新与 CLI 测试对话自动清理。",
   "license": "MIT",
   "author": {
@@ -122,7 +122,7 @@
       {
         "key": "apiBaseUrl",
         "title": "HTTP API 基址",
-        "description": "仅在「HTTP API」通道生效，如 https://api.openai.com/v1 或兼容中转站地址。",
+        "description": "仅在「HTTP API」通道生效，须为干净的 http:// 或 https:// 地址（不含凭据、查询参数或锚点），如 https://api.openai.com/v1；同步模型时禁止重定向转发 API Key。",
         "type": "string",
         "default": "",
         "placeholder": "https://api.example.com/v1"
@@ -155,7 +155,7 @@
       {
         "key": "dubiasUpdateIntervalHours",
         "title": "Dubias 参考库定期检查周期",
-        "description": "按设定周期在后台比对上游参考库版本号，仅在有新模型发布时增量下载并热更新，无更新几乎零流量。",
+        "description": "按设定周期从 lm.ikale.io / cdn.jsdmirror.com 比对上游参考库版本号并校验 SHA-256 后增量更新到本地 lmfpd 缓存（data.bin）。设为「关闭定期更新」时彻底停止后台联网检查。",
         "type": "integer",
         "default": 24,
         "enum": [

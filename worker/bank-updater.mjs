@@ -4,7 +4,7 @@
  * - 有新版时下载到临时 staging 缓存文件，校验通过后原子替换主缓存并热切换检测器。
  */
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,6 +13,7 @@ import { DEFAULT_DATA_URLS, loadDetector } from './vendor/lmfpd-sdk.mjs'
 import { applyProcessProxy } from './probers.mjs'
 
 const DETECTOR_KEY = 'shared_detector.bin'
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 
 /**
  * 与 lmfpd-sdk 保持完全一致的本地缓存路径。
@@ -69,8 +70,8 @@ async function fetchRemoteBundle(sources) {
       const resp = await fetch(url, { signal: AbortSignal.timeout(12_000) })
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
       const bundle = await resp.json()
-      const sha256 = String(bundle?.files?.[DETECTOR_KEY]?.sha256 || '')
-      if (!sha256) throw new Error('无效的 bundle.json')
+      const sha256 = String(bundle?.files?.[DETECTOR_KEY]?.sha256 || '').trim().toLowerCase()
+      if (!SHA256_HEX_RE.test(sha256)) throw new Error('无效的 bundle.json（缺少合法 sha256）')
       return { source, bundle, sha256 }
     } catch (err) {
       failures.push(`${source} (${err?.message || '请求失败'})`)
@@ -80,7 +81,37 @@ async function fetchRemoteBundle(sources) {
 }
 
 /**
- * 检查上游 Dubias 参考库版本，若有更新则原子下载并返回可直接热切换的新 detector 实例。
+ * 校验缓存文件内 shared_detector.bin 原始字节的 SHA-256，并与 bundle.json（及可选预期值）比对。
+ */
+export async function verifyStagedBankSha256(filePath, expectedSha256 = '') {
+  const raw = await fsp.readFile(filePath)
+  if (raw.length < 8) {
+    throw new Error('Dubias 参考库缓存文件不完整，已拒绝替换。')
+  }
+  const bundleLen = raw.readUInt32LE(0)
+  if (!bundleLen || bundleLen > 16 * 1024 * 1024 || 4 + bundleLen >= raw.length) {
+    throw new Error('Dubias 参考库缓存头长度异常，已拒绝替换。')
+  }
+  const bundle = JSON.parse(raw.subarray(4, 4 + bundleLen).toString('utf8'))
+  const bundledSha = String(bundle?.files?.[DETECTOR_KEY]?.sha256 || '').trim().toLowerCase()
+  if (!SHA256_HEX_RE.test(bundledSha)) {
+    throw new Error('Dubias 参考库元数据缺少合法 SHA-256，已拒绝替换。')
+  }
+  if (expectedSha256) {
+    const expected = String(expectedSha256).trim().toLowerCase()
+    if (!SHA256_HEX_RE.test(expected) || bundledSha !== expected) {
+      throw new Error('Dubias 参考库元数据哈希与远端 bundle.json 不一致，已拒绝替换。')
+    }
+  }
+  const actualSha = createHash('sha256').update(raw.subarray(4 + bundleLen)).digest('hex')
+  if (actualSha !== bundledSha) {
+    throw new Error(`Dubias 参考库完整性校验失败（期望 ${bundledSha.slice(0, 12)}，实际 ${actualSha.slice(0, 12)}），已拒绝替换。`)
+  }
+  return { sha256: actualSha, bundle }
+}
+
+/**
+ * 检查上游 Dubias 参考库版本，若有更新则原子下载、校验 SHA-256 后返回可直接热切换的新 detector 实例。
  */
 export async function checkAndUpdateDubiasBank({
   proxy = '',
@@ -109,11 +140,16 @@ export async function checkAndUpdateDubiasBank({
     }
   }
 
-  // 上游有新版：下载到临时 staging 文件，校验解码成功后再原子替换主缓存
+  // 上游有新版：下载到临时 staging 文件，校验解码与 SHA-256 通过后再原子替换主缓存
   await fsp.mkdir(path.dirname(cachePath), { recursive: true })
   const stagingPath = `${cachePath}.update-${randomBytes(6).toString('hex')}`
   try {
-    const detector = await loadDetector({ source: [source, ...sources.filter((s) => s !== source)], cache: stagingPath })
+    const detector = await loadDetector({
+      source: [source, ...sources.filter((s) => s !== source)],
+      cache: stagingPath,
+      ttl: Number.MAX_SAFE_INTEGER,
+    })
+    await verifyStagedBankSha256(stagingPath, sha256)
     await fsp.rename(stagingPath, cachePath)
     const freshInfo = (await readLocalBankInfo(cachePath)) || {
       builtAt: detector.builtAt || String(bundle.built_at || ''),

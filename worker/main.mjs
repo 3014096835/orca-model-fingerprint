@@ -17,6 +17,7 @@ import {
   PROBE_COUNT,
   statusBarForState,
   targetStats,
+  validApiBaseUrl,
   validProxyUrl,
 } from './verdict.mjs'
 import {
@@ -31,7 +32,7 @@ import {
   runProbeBatch,
 } from './probers.mjs'
 import { detectBrowser, openModelBankSession } from './modelbank.mjs'
-import { checkAndUpdateDubiasBank, readLocalBankInfo } from './bank-updater.mjs'
+import { checkAndUpdateDubiasBank, readLocalBankInfo, resolveDubiasCachePath, verifyStagedBankSha256 } from './bank-updater.mjs'
 
 const HISTORY_KEY = 'fingerprint.history.v1'
 const AUTO_META_KEY = 'fingerprint.autoMeta.v1'
@@ -174,9 +175,21 @@ export default async function activate(orca) {
   async function getDetector(proxy = '') {
     applyProcessProxy(proxy)
     if (!detectorPromise) {
-      detectorPromise = loadDetector()
+      // 将 ttl 设为 Number.MAX_SAFE_INTEGER，禁止 lmfpd-sdk 内部按默认 24h 擅自后台联网，
+      // 定期检查完全交由 bank-updater.mjs 按用户配置的 dubiasUpdateIntervalHours 控制。
+      const cachePath = resolveDubiasCachePath()
+      const hadLocalCache = Boolean(await readLocalBankInfo(cachePath))
+      detectorPromise = loadDetector({ cache: cachePath, ttl: Number.MAX_SAFE_INTEGER })
         .then(async (det) => {
-          const info = await readLocalBankInfo()
+          if (!hadLocalCache) {
+            try {
+              await verifyStagedBankSha256(cachePath)
+            } catch (verifyErr) {
+              await import('node:fs/promises').then((m) => m.rm(cachePath, { force: true })).catch(() => {})
+              throw verifyErr
+            }
+          }
+          const info = await readLocalBankInfo(cachePath)
           detectorMeta = {
             ...detectorMeta,
             loaded: true,
@@ -815,6 +828,12 @@ export default async function activate(orca) {
           }
           applyProcessProxy(value || '')
         }
+        if (key === 'apiBaseUrl') {
+          const trimmedBase = String(value || '').trim()
+          if (trimmedBase && !validApiBaseUrl(trimmedBase)) {
+            throw new Error('HTTP API 基址无效，请填写干净的 http:// 或 https:// 地址（不含凭据、查询参数或锚点）')
+          }
+        }
         await orca.host.call('settings.set', { key, value })
       }
     }
@@ -869,11 +888,17 @@ export default async function activate(orca) {
   }
   await refreshWorkspaceAndAgents()
   await updateStatusBar()
-  // 后台预热参考库（不阻塞插件启动），并按周期定时静默检查上游更新
+  // 后台预热参考库（不阻塞插件启动）：
+  // 若本地已有缓存则纯离线加载；若尚无缓存且用户关闭了定期更新（dubiasUpdateIntervalHours = 0），则延迟到首次抽测或手动更新时再下载。
   readSettings()
-    .then((s) => getDetector(s.httpProxy || ''))
-    .then(() => pushPanelUpdate())
-    .then(() => maybePeriodicBankCheck())
+    .then(async (s) => {
+      const hasCache = Boolean(await readLocalBankInfo())
+      const intervalHours = Number(s.dubiasUpdateIntervalHours) || 0
+      if (!hasCache && intervalHours <= 0) return
+      await getDetector(s.httpProxy || '')
+      pushPanelUpdate()
+      if (intervalHours > 0) await maybePeriodicBankCheck()
+    })
     .catch((err) => orca.log(`Dubias bank warmup skipped: ${err?.message || err}`))
 
   if (bankTimer) clearInterval(bankTimer)
